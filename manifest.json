@@ -1,0 +1,5 @@
+{
+  "id": "easynotessync", "name": "EasyNotesSync", "version": "0.1.502",
+  "minAppVersion": "1.11.4", "description": "连接代码托管平台，同步笔记、查看历史、处理冲突和管理大附件。",
+  "author": "EasyNotesSync", "isDesktopOnly": false
+}

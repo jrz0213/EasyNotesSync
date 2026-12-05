@@ -1,0 +1,30 @@
+{
+  "name": "easynotessync",
+  "version": "0.1.502",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && node esbuild.mjs",
+    "package": "pnpm run build && python scripts/package.py",
+    "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs"
+  },
+  "dependencies": {
+    "buffer": "^6.0.3",
+    "diff": "^8.0.4",
+    "diff3": "0.0.3",
+    "ignore": "^7.0.5",
+    "isomorphic-git": "^1.37.4",
+    "picomatch": "^4.0.7",
+    "sha.js": "2.4.12",
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/picomatch": "^4.0.3",
+    "@xmldom/xmldom": "^0.9.12",
+    "esbuild": "^0.25.0",
+    "happy-dom": "^20.14.6",
+    "obsidian": "latest",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}
