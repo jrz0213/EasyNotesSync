@@ -25,6 +25,22 @@ test('sync status and nested exclusion errors follow the selected language', () 
   } finally { setLanguage('zh'); }
 });
 
+test('parent merge warnings keep paths intact in both languages', () => {
+  const file = 'vault/笔记/new.md';
+  const collision = '合并可能覆盖本机未跟踪的文件或目录，请先移到仓库外再同步：' + file;
+  try {
+    setLanguage('en');
+    assert.equal(diagnostic(collision), 'Move this untracked file or folder outside the repository before syncing to prevent it from being overwritten. ' + file);
+    assert.equal(diagnostic('远端包含当前规则排除的文件，请检查后继续：' + file),
+      'Check this remote file excluded by your storage rules before continuing. ' + file);
+    assert.equal(diagnostic('请在 GitHub Desktop 检查特殊文件：' + file), 'Review this special file in GitHub Desktop. ' + file);
+    assert.equal(diagnostic('无法确定待合并的提交'), 'Could not identify the commits to merge.');
+    assert.match(diagnostic('当前仓库使用稀疏检出或 skip-worktree 标记，请先恢复完整工作区再同步'), /sparse checkout.*skip-worktree/);
+    assert.match(diagnostic('Git 暂存区包含 assume-unchanged 标记，请先清除此标记再同步'), /Clear.*assume-unchanged/);
+  } finally { setLanguage('zh'); }
+  assert.equal(diagnostic(collision), collision);
+});
+
 test('cancelled changes message is shown in English', () => {
   try { setLanguage('en'); assert.equal(tr('已取消修改'), 'Changes cancelled'); }
   finally { setLanguage('zh'); }

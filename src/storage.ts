@@ -50,6 +50,36 @@ export interface InstallGuardInfo {
   path: string; beforeSize: number | null; afterSize: number | null; downloadedPath: string | null; backupPath?: string;
 }
 const jsonWrites = new WeakMap<object, Map<string, Promise<void>>>();
+async function serializeJson<T>(storage: Storage, path: string, operation: () => Promise<T>) {
+  const key = storage.adapter ?? storage;
+  let queue = jsonWrites.get(key);
+  if (!queue) { queue = new Map(); jsonWrites.set(key, queue); }
+  const task = (queue.get(path) ?? Promise.resolve()).then(operation);
+  const tail = task.then(() => {}, () => {});
+  queue.set(path, tail);
+  try { return await task; } finally { if (queue.get(path) === tail) queue.delete(path); }
+}
+
+// Only disposable histories may be quarantined. Never apply this to sync journals.
+export function readHistoryRows<T>(storage: Storage, path: '.easy-github/sync-records.json' | '.easy-github/transfers.json',
+  valid: (row: T) => boolean): Promise<T[]> {
+  return serializeJson(storage, path, async () => {
+    for (const suffix of ['.tmp', '']) {
+      try {
+        const rows = await storage.json<T[]>(path);
+        if (rows === null) return [];
+        if (Array.isArray(rows)) return rows.filter(row => row && typeof row === 'object' && valid(row));
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+      const source = path + suffix;
+      if (await storage.adapter.exists(source)) {
+        await storage.adapter.rename(source, source + '.damaged-' + crypto.randomUUID());
+      }
+    }
+    return [];
+  });
+}
 const statusFile = /^\.easy-github\/(?:transfers|sync-records|transaction|remote-state)\.json(?:\.tmp)?$/;
 const statusReadLimit = 256 * 1024;
 const privateLooseObject = /^\.easy-github\/repo\/objects\/[a-f0-9]{2}\/[a-f0-9]{38}$/;
@@ -201,18 +231,20 @@ export class Storage {
   }
   async json<T>(path: string): Promise<T | null> {
     if (await this.adapter.exists(`${path}.tmp`)) {
-      try { return JSON.parse(await this.text(`${path}.tmp`)) as T; } catch {}
+      const temporary = path + '.tmp';
+      try { return JSON.parse(await this.text(temporary)) as T; }
+      catch (error) {
+        // A partial write or a completed rename can expose the previous file.
+        // An unreadable recovery file may still contain the newest transaction.
+        if (!(error instanceof SyntaxError) && await this.adapter.exists(temporary)) throw error;
+      }
     }
     if (!await this.adapter.exists(path)) return null;
     return JSON.parse(await this.text(path)) as T;
   }
   async atomicJson(path: string, value: unknown): Promise<void> {
     path = safePath(path);
-    let queue = jsonWrites.get(this.adapter);
-    if (!queue) { queue = new Map(); jsonWrites.set(this.adapter, queue); }
-    const task = (queue.get(path) ?? Promise.resolve()).then(() => this.atomicJsonWrite(path, value));
-    const tail = task.then(() => {}, () => {}); queue.set(path, tail);
-    try { await task; } finally { if (queue.get(path) === tail) queue.delete(path); }
+    return serializeJson(this, path, () => this.atomicJsonWrite(path, value));
   }
   private async atomicJsonWrite(path: string, value: unknown): Promise<void> {
     const temporary = `${path}.tmp`;

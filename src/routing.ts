@@ -53,7 +53,7 @@ function legacyBounds(condition: string) {
 export function validateRule(rule: StorageRule) {
   if (!rule || typeof rule.id !== 'string' || !rule.id || typeof rule.name !== 'string' || typeof rule.pattern !== 'string' || typeof rule.enabled !== 'boolean') throw new Error('规则格式有误');
   if (!rule.name.trim()) throw new Error('请填写规则名称');
-  if (!Object.hasOwn(channelNames, rule.channel)) throw new Error('请选择上传渠道');
+  if (typeof rule.channel !== 'string' || !Object.hasOwn(channelNames, rule.channel)) throw new Error('请选择上传渠道');
   if (rule.sizeCondition !== undefined && typeof rule.sizeCondition !== 'string') throw new Error('大小格式有误');
   const expressions = rule.pattern.split(/\r\n?|\n/).map((line, index) => {
     if (!line.trim()) return null;

@@ -2,7 +2,6 @@ import { exclusionRegexes } from './exclusions';
 import { ExistingGit, readFileTree } from './existing';
 import { conflictFingerprint, localConflictCopyPath, type ConflictVersions, type ConflictResolution } from './conflicts';
 import git from 'isomorphic-git';
-import { Buffer } from 'buffer';
 import createHash from 'sha.js';
 import ignore from 'ignore';
 import { Storage, hash, nativeFileIdentity, safePath } from './storage';
@@ -13,7 +12,7 @@ import { remoteConnection, remoteRefs, validBranch, type ProviderId } from './pr
 import { textFile, mergeText, allowsContentDiff, DEFAULT_DIFF_EXTENSIONS } from './merge';
 import { allowedGitSuffixes, compileRules, mayIgnoreGit, nonGitSuffixes, routeFile, routeWithMargin, type StorageRule } from './routing';
 import { Transfers, type TransferProgress } from './transfers';
-import { ROUTING_IGNORE_START, gitIgnoreScan, hasRoutingSuffixes, localRoutingBlock, mergeLargeGeneratedIgnore, onlyGeneratedIgnoreChanges, updateGitAllowlist, routingIgnore, routingIgnored, sharedIgnoreDefaults, locallyPreserved, updateLocallyPreserved } from './git-routing-ignore';
+import { appendIgnoreRules, ROUTING_IGNORE_START, gitIgnoreScan, hasRoutingSuffixes, localRoutingBlock, mergeLargeGeneratedIgnore, onlyGeneratedIgnoreChanges, updateGitAllowlist, routingIgnore, routingIgnored, sharedIgnoreDefaults, locallyPreserved, updateLocallyPreserved } from './git-routing-ignore';
 import { NotePriority } from './priority';
 import { MobileAttachmentDecision } from './mobile-install-guard';
 import { nativeOid, type HistoryPage, type NativeHistory } from './native-history';
@@ -86,8 +85,8 @@ export function protectedPath(path: string): boolean {
   return parts.some(part => ['.git', '.easy-github', '.obsidian', '.trash'].includes(part));
 }
 export function exclusionRule(path: string, folder = false): string {
-  const selected = safePath(path.trim());
-  if (!selected) throw new Error('请选择要排除的文件或文件夹路径');
+  const selected = safePath(path);
+  if (!selected.trim()) throw new Error('请选择要排除的文件或文件夹路径');
   return `/${selected.replace(/[!*?\[\]# ]/g, character => `\\${character}`)}${folder ? '/' : ''}`;
 }
 
@@ -673,13 +672,13 @@ export class Engine {
         if (folder) rules.push(`!${exclusionRule(relative, true)}**`);
         return rules;
       };
-      const own = this.settings.exclude.trimEnd() + '\n' + exceptions(path, this.settings.exclude).join('\n') + '\n';
+      const own = appendIgnoreRules(this.settings.exclude, exceptions(path, this.settings.exclude));
       if (scope !== 'local') for (const source of await this.ignoreSources(path, folder)) {
         const prefix = source.slice(0, -'.gitignore'.length);
         const relative = path.startsWith(prefix) ? path.slice(prefix.length) : '';
         const expected = await this.storage.read(source);
         const original = new TextDecoder().decode(expected);
-        let text = original.trimEnd() + '\n' + exceptions(relative, original).join('\n') + '\n';
+        let text = appendIgnoreRules(original, exceptions(relative, original));
         if (source === '.gitignore') {
           const selected = exclusionRule(path);
           text = updateLocallyPreserved(text, [], rule => rule === selected || folder && rule.startsWith(`${selected}/`));
@@ -703,7 +702,7 @@ export class Engine {
       const expected = await this.storage.adapter.exists('.gitignore') ? await this.storage.read('.gitignore') : null;
       const text = new TextDecoder().decode(expected ?? new Uint8Array());
       const rule = exclusionRule(path, folder);
-      const ignored = text.split(/\r?\n/).includes(rule) ? text : text.trimEnd() + '\n' + rule + '\n';
+      const ignored = text.split(/\r?\n/).includes(rule) ? text : appendIgnoreRules(text, [rule]);
       const updated = updateLocallyPreserved(ignored, affected.map(file => exclusionRule(file)));
       if (!await this.storage.guardedUpdate('.gitignore', expected, new TextEncoder().encode(updated))) throw new Error('规则文件已经变化，请重试');
       await this.snapshot(override);

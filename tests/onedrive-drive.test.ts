@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { OneDriveDrive } from '../src/onedrive-drive';
 import type { OneDrive, OneDriveEntry } from '../src/onedrive';
-import type { Storage } from '../src/storage';
+import { hash, type Storage } from '../src/storage';
 import type { OneDriveResumableUpload } from '../src/onedrive-resume';
 import type { FileSource } from '../src/file-io';
 import { OneDriveUploadExpiredError } from '../src/onedrive-upload';
@@ -15,6 +15,18 @@ function fixture(entries: Record<string, OneDriveEntry[]>) {
   return { drive, calls: () => calls };
 }
 const entry = (id: string, name: string, directory: boolean, size = 0): OneDriveEntry => ({ id, name, directory, size, etag: id });
+
+test('OneDrive inventories keep real empty objects and Trash files while hiding incomplete uploads', async () => {
+  const empty = await hash(new Uint8Array()), unfinished = 'a'.repeat(64);
+  const { drive } = fixture({
+    root: [entry('upload', '上传', true), entry('trash', 'Trash', true)],
+    upload: [entry('empty', empty, false), entry('stub', unfinished, false)],
+    trash: [entry('backup', 'empty-backup', false)],
+  });
+  assert.deepEqual(await drive.list('objects'), [`objects/${empty}`]);
+  assert.deepEqual(await drive.stat(`objects/${unfinished}`), { size: 0 });
+  assert.deepEqual(await drive.list('Trash'), ['Trash/empty-backup']);
+});
 
 test('OneDrive resumes its own pending session when the destination is a zero-byte placeholder', async () => {
   const api = { listEntries: async (parent: string) => parent === 'root' ? [entry('upload', '上传', true)] : [entry('placeholder', 'abc', false)] } as unknown as OneDrive;

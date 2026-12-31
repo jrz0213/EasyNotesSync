@@ -1,4 +1,4 @@
-import { Storage } from './storage';
+import { readHistoryRows, type Storage } from './storage';
 import { redact } from './diagnostics';
 import type { Request } from './network';
 const transferHistory = '.easy-github/transfers.json';
@@ -81,19 +81,11 @@ export class Transfers {
     return this.rowsTask;
   }
   private async readRows(): Promise<Transfer[]> {
-    try {
-      const rows = await this.storage.json<Transfer[]>(transferHistory);
-      if (rows === null || Array.isArray(rows)) return rows ?? [];
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
-    const damaged = transferHistory + '.damaged-' + crypto.randomUUID();
-    const adapter = this.storage.adapter;
-    for (const suffix of ['', '.tmp']) {
-      const source = transferHistory + suffix;
-      if (await adapter.exists(source)) await adapter.rename(source, damaged + suffix);
-    }
-    return [];
+    return readHistoryRows<Transfer>(this.storage, transferHistory, row =>
+      typeof row.id === 'string' && typeof row.connection === 'string' && typeof row.path === 'string' &&
+      Number.isFinite(row.size) && Number.isFinite(row.startedAt) &&
+      ['上传中', '下载中', '完成', '失败', '中断'].includes(row.status) &&
+      [row.error, row.source, row.destination, row.phase].every(value => value === undefined || typeof value === 'string'));
   }
   private async update(mutate: (rows: Transfer[]) => void | false, keepOnWriteFailure = false) {
     const task = this.task.then(async () => {

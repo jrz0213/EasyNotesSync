@@ -5960,6 +5960,51 @@ test('transfer page contains cloud chunking and distinguishes LFS verification',
   } finally { await state.close(); }
 });
 
+test('sync settings manage exact manual exclusions lazily and preserve other ignore patterns', async () => {
+  const state = await fixture();
+  try {
+    const p = state.plugin;
+    let scans = 0;
+    p.engine.exclusionPreview = p.engine.routingPreview = async () => { scans++; return []; };
+    p.engine.invalidateFile = state.realEngine.invalidateFile.bind(state.realEngine);
+    const original = '*.tmp\n/keep/**\n!/keep/file.bin\n# retained\n';
+    p.data.settings.exclude = original;
+    await p.setManualPathIgnored(' 草稿 [1].bin', true);
+    for (let i = 0; i < 20; i++) await p.setManualPathIgnored('dir/' + i + '.bin', true);
+    const before = p.data.settings.exclude;
+    await p.openSettings('文件与附件');
+    const group = state.settingsRoot.querySelector('[data-eg-manual-exclusions]');
+    assert.ok(group);
+    assert.equal(group.querySelectorAll('button').length, 0);
+    group.open = true;
+    group.dispatchEvent(new state.window.Event('toggle'));
+    await delay(5);
+    const remove = () => group.querySelectorAll('[aria-label="取消本机忽略"]');
+    assert.equal(remove().length, 20);
+    assert.ok(group.textContent.includes(' 草稿 [1].bin'));
+    group.querySelector('[aria-label="显示更多文件"]').click(); await delay(5);
+    assert.equal(remove().length, 21);
+    remove()[0].click(); await delay(5);
+    const confirm = () => state.modals.at(-1).contentEl.querySelector('[aria-label="确认移除"]');
+    assert.equal(p.data.settings.exclude, before);
+    p.currentSync = Promise.resolve();
+    confirm().click(); await delay(5);
+    assert.equal(p.data.settings.exclude, before);
+    p.currentSync = undefined;
+    state.modals.at(-1).close();
+    remove()[0].click(); await delay(5);
+    p.persist = async () => { throw new Error('disk full'); };
+    confirm().click(); await delay(5);
+    assert.equal(p.data.settings.exclude, before);
+    p.persist = async () => {};
+    confirm().click(); await delay(5);
+    assert.ok(p.data.settings.exclude.startsWith(original));
+    assert.doesNotMatch(p.data.settings.exclude, /草稿/);
+    assert.equal(remove().length, 20);
+    assert.equal(scans, 0);
+  } finally { await state.close(); }
+});
+
 test('manual transfer rows confirm ignore before a destination has been selected', async () => {
   const state = await fixture();
   try {
@@ -5984,6 +6029,14 @@ test('manual transfer rows confirm ignore before a destination has been selected
     assert.doesNotMatch(pending.textContent, /manual\.bin/);
     assert.match(pending.textContent, /没有待上传的手动文件/);
     assert.equal((await state.plugin.ignoredUploadFiles(['manual.bin'])).length, 0);
+    assert.equal(await realEngine.storage.text('manual.bin'), 'manual upload');
+    await state.plugin.openSettings('文件与附件');
+    const group = state.settingsRoot.querySelector('[data-eg-manual-exclusions]');
+    group.open = true;
+    group.dispatchEvent(new state.window.Event('toggle')); await delay(5);
+    group.querySelector('[aria-label="取消本机忽略"]').click(); await delay(5);
+    state.modals.at(-1).contentEl.querySelector('[aria-label="确认移除"]').click(); await delay(25);
+    assert.match(pending.textContent, /manual\.bin/);
     assert.equal(await realEngine.storage.text('manual.bin'), 'manual upload');
   } finally { await state.close(); }
 });
@@ -7400,6 +7453,56 @@ test('automatic sync rechecks the interval and connection after a journal read',
     await plugin.tick();
     assert.equal(checks, 1);
   } finally { await state.close(); }
+});
+
+test('desktop parent handoff checks ignored and excluded paths before advancing its base', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ens-handoff-base-')));
+  const vault = path.join(root, 'vault');
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = title => git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', title);
+  let state;
+  try {
+    git('init', '-q', '-b', 'main');
+    git('config', 'core.autocrlf', 'false');
+    git('remote', 'add', 'origin', 'https://github.com/example/notes.git');
+    fs.mkdirSync(vault);
+    fs.writeFileSync(path.join(vault, 'start.md'), 'initial');
+    git('add', 'vault/start.md');
+    commit('initial');
+    const head = git('rev-parse', 'HEAD');
+    const addIncoming = (branch, file) => {
+      git('switch', '-qc', branch);
+      fs.writeFileSync(path.join(vault, file), 'incoming');
+      git('add', '-f', '--', 'vault/' + file);
+      commit(branch);
+      const base = git('rev-parse', 'HEAD');
+      git('switch', '-q', 'main');
+      return base;
+    };
+    const ignored = addIncoming('ignored', 'local.md');
+    const excluded = addIncoming('excluded', 'not-for-git.pdf');
+    const allowed = addIncoming('allowed', 'new.md');
+    fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n/vault/local.md\n');
+    fs.writeFileSync(path.join(vault, 'local.md'), 'only copy');
+    state = await fixture({}, { settings: { repository: 'example/notes', provider: 'github', branch: 'main', gitBackend: 'system',
+      parentBinding: { root, prefix: 'vault', remote: 'origin', remoteBranch: 'main' }, autoSync: false, syncOnOpen: false,
+      storageRules: [{ enabled: true, id: 'notes', name: 'Notes', pattern: '**/*.md', channel: 'git' }] } },
+    { vaultRoot: vault, execFile });
+    state.plugin.engine = state.realEngine;
+    const advance = base => state.realEngine.parentAdvanceHandoffBase(head, base);
+    await assert.rejects(advance(ignored));
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    assert.equal(fs.readFileSync(path.join(vault, 'local.md'), 'utf8'), 'only copy');
+    await assert.rejects(advance(excluded), /当前规则排除/);
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    assert.equal(fs.existsSync(path.join(vault, 'not-for-git.pdf')), false);
+    await advance(allowed);
+    assert.equal(git('rev-parse', 'HEAD'), allowed);
+    assert.equal(fs.readFileSync(path.join(vault, 'new.md'), 'utf8'), 'incoming');
+  } finally {
+    if (state) await state.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('desktop parent precheck waits before starting a Git remote query', async () => {

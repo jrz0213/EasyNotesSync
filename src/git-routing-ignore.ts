@@ -13,6 +13,13 @@ const ALLOW_START = '# BEGIN EasyNotesSync Git allowlist';
 const ALLOW_END = '# END EasyNotesSync Git allowlist';
 type Destination = 'cloud' | 'ignore';
 
+// A trailing escaped space belongs to the pattern. Never trim existing rules.
+export function appendIgnoreRules(original: string, rules: string[]) {
+  const newline = original.includes('\r\n') ? '\r\n' : '\n';
+  const separator = original && !original.endsWith('\n') ? newline : '';
+  return original + separator + rules.join(newline) + newline;
+}
+
 export function sharedIgnoreDefaults(original: string) {
   const newline = original.includes('\r\n') ? '\r\n' : '\n';
   if (original.split(/\r?\n/).includes(DEFAULTS_START)) return original;

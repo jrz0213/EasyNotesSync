@@ -435,7 +435,8 @@ export class ExistingGit {
     try {
       await this.validate(branch);
       const recovered = await this.recoverPublication();
-      if (await this.storage.adapter.exists('.git/index')) await assertNoUnmergedIndex(await this.storage.read('.git/index'));
+      if (await this.storage.adapter.exists('.git/index'))
+        await assertNoUnmergedIndex(await this.storage.read('.git/index'), { requireFullWorktree: true });
       const previous = await this.storage.json<Checkpoint>(this.checkpoint);
       if (previous) {
         if (previous.branch !== branch || previous.after && previous.after !== await this.head()) throw new Error('Git 状态在中断后发生变化，请先检查仓库');

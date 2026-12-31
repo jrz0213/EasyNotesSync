@@ -40,13 +40,13 @@ import { gitLabRepositories } from './gitlab-repositories';
 import { giteeRepositories } from './gitee-repositories';
 import { codeupRepositories, codeupRepository } from './codeup-repositories';
 import { NotePriority, unresolvedAttachment } from './priority';
-import { checkParentRemote, nativePackThreads, parentNeedsSync, pushParentHandoff, synchronizeParent } from './parent-sync';
+import { checkParentRemote, nativePackThreads, parentNeedsSync, pushParentHandoff, synchronizeParent, verifyParentMerge } from './parent-sync';
 import { adoptParentHandoff, requireIdleParentGit, requireParentHandoffPathFree, requireParentRemovalBaseline } from './parent-commit';
 import { hostedRemote } from './existing';
 import { protectPluginDirectory } from './plugin-exclude';
 import { inspectParentRepository, parentConnection, parentGitStorageBytes, parentRepositories } from './parent-repository';
 import { desktopAtomicInstall, desktopReadRange, desktopRemoveEmptyDirectory } from './desktop-atomic-install';
-import { sharedIgnoreDefaults } from './git-routing-ignore';
+import { appendIgnoreRules, sharedIgnoreDefaults } from './git-routing-ignore';
 import { mobileAttachmentPath } from './mobile-install-guard';
 import { ConfigBackup } from './config-backup';
 import { ConfigPackage, MAX_CONFIG_PACKAGE_BYTES } from './config-package';
@@ -207,16 +207,20 @@ export default class EasyGitHub extends Plugin {
   }
 
   async setManualPathIgnored(path: string, ignored: boolean) {
+    if (this.syncing) throw new Error(tr('请等待当前任务结束'));
     await this.engine.exclusive(async () => {
       const settings = this.data.settings;
       const original = settings.exclude || '';
       const rule = exclusionRule(path);
       const lines = original.split(/\r?\n/);
       if (lines.includes(rule) === ignored) return;
-      settings.exclude = ignored ? original.trimEnd() + '\n' + rule + '\n' : lines.filter(line => line !== rule).join('\n');
+      settings.exclude = ignored ? appendIgnoreRules(original, [rule]) : lines.filter(line => line !== rule).join('\n');
       try { await this.persist(); } catch (error) { settings.exclude = original; throw error; }
       this.engine.invalidateFile(path);
     }, { repository: false, refreshFiles: false });
+    if (!ignored) for (const leaf of this.openViews()) {
+      if (leaf.view instanceof SyncView) leaf.view.refreshManualFiles?.();
+    }
   }
   async uploadPending(target: UploadTarget, paths: string[], selectedConnection?: string, onUploaded?: (path: string) => void) {
     if (!paths.length) return;
@@ -1418,11 +1422,12 @@ export default class EasyGitHub extends Plugin {
       };
       this.engine.parentAdvanceHandoffBase = async (head, base) => {
         const { run, binding, nearest } = await parentCommand();
+        await verifyParentMerge(run, fs, path, nearest.root, binding.prefix, head, base, parentFileEligibility());
         await requireIdleParentGit(run, fs, path, nearest.root);
         if ((await run(['symbolic-ref', '--short', 'HEAD'])).trimEnd() !== binding.branch ||
             (await run(['rev-parse', '--verify', 'HEAD'])).trim() !== head)
           throw new Error('本机 Git 分支已变化，请重新准备迁移');
-        await run(['merge', '--ff-only', base]);
+        await run(['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-overwrite-ignore', base]);
         if ((await run(['rev-parse', '--verify', 'HEAD'])).trim() !== base)
           throw new Error('本机 Git 分支已变化，请重新准备迁移');
       };
@@ -2078,7 +2083,7 @@ export default class EasyGitHub extends Plugin {
       const expected = await this.engine.storage.adapter.exists('.gitignore') ? await this.engine.storage.read('.gitignore') : null;
       const original = new TextDecoder().decode(expected ?? new Uint8Array());
       const rule = exclusionRule(path, folder);
-      const updated = original.split(/\r?\n/).includes(rule) ? original : original.trimEnd() + '\n' + rule + '\n';
+      const updated = original.split(/\r?\n/).includes(rule) ? original : appendIgnoreRules(original, [rule]);
       await this.engine.updateIgnoreFile('.gitignore', expected, updated);
       modal.close(); await this.openPage('同步');
     });
@@ -3665,7 +3670,9 @@ class SyncView extends ItemView {
   private transferItemSignatures = new WeakMap<HTMLElement, string>();
   private transferItemUpdates = new WeakMap<HTMLElement, (row: Transfer) => boolean>();
   private manualTransferRead?: AbortController;
+  refreshManualFiles?: () => void;
   private releasePageElements() {
+    this.refreshManualFiles = undefined;
     this.historyPathsRead?.abort(); this.historyPathsRead = undefined;
     this.manualTransferRead?.abort(); this.manualTransferRead = undefined;
     this.transferList = undefined; this.transferState = undefined; this.transferPause = undefined;
@@ -3694,7 +3701,7 @@ class SyncView extends ItemView {
         const modal = new Modal(this.app);
         modal.titleEl.setText(tr('忽略文件'));
         modal.contentEl.createEl('p', { text: file.path });
-        modal.contentEl.createEl('p', { text: tr('此文件将从待传输列表移除。你可以在忽略设置中管理这条规则。') });
+        modal.contentEl.createEl('p', { text: tr('此文件将从待传输列表移除。可在「同步设置 → 手动忽略的文件」中管理。') });
         const actions = modal.contentEl.createDiv({ cls: 'eg-actions' });
         button(actions, '取消', async () => modal.close());
         button(actions, '确认忽略', async () => {
@@ -3922,6 +3929,13 @@ class SyncView extends ItemView {
       void loadPending(target.value as UploadTarget, revision, status);
     };
     target.addEventListener('change', reloadManual);
+    this.refreshManualFiles = () => {
+      if (!pending.isConnected) return;
+      this.manualTransferRead?.abort();
+      scan = undefined;
+      if (pending.open) reloadManual();
+      else reloadOnExpand = true;
+    };
     if (pending.open && !target.value) loadUnselected();
     const toolbar = body.createDiv({ cls: 'eg-transfer-toolbar' });
     this.transferState = toolbar.createSpan({ attr: { role: 'status', 'aria-live': 'polite' } });
@@ -5175,6 +5189,7 @@ class SettingsTab extends PluginSettingTab {
         }
         else if (section === '文件与附件') {
           this.fileSettings(content);
+          this.manualExclusions(content);
           this.syncGitIgnoreSettings(content);
           const advanced = disclosure(content, 'settings/sync-advanced', '高级设置', this.groupStates, false);
           this.routingMarginSetting(advanced);
@@ -6577,61 +6592,53 @@ class SettingsTab extends PluginSettingTab {
       } catch (error) { status.setText(message(error)); throw error; }
     }, false, canEdit));
   }
-  private async exclusionSettings(body: HTMLElement) {
-    body.createEl('h3', { text: tr('本机忽略') });
-    let path = '';
-    let folder = false;
-    new Setting(body).setName(tr('路径')).addText(text => text.setPlaceholder(tr('例如：附件/临时图片.png')).onChange(value => { path = value; }));
-    new Setting(body).setName(tr('类型')).addDropdown(dropdown => dropdown.addOption('file', tr('文件')).addOption('folder', tr('文件夹'))
-      .onChange(value => { folder = value === 'folder'; }));
-    const preview = body.createDiv();
-    const showPreview = async () => {
-      const entries = await this.plugin.engine.exclusionPreview(this.plugin.data.settings.exclude);
-      preview.empty();
-      const matched = entries.filter(entry => entry.localMatched ?? entry.matched);
-      preview.createEl('p', { text: trf`已排除 ${matched.filter(entry => entry.excluded).length} · 已跟踪 ${matched.filter(entry => entry.tracked).length}` });
-      for (const entry of matched) {
-        const row = preview.createDiv({ cls: 'eg-history' });
-        row.createEl('p', { text: `${entry.path} · ${tr(entry.tracked ? '已跟踪，继续同步' : '已排除')}` });
-        row.createEl('p', { text: tr(entry.reason || '忽略规则匹配'), cls: 'eg-muted' });
-        button(row, '取消本机忽略', async () => this.plugin.includeFile(entry.path));
-        if (entry.tracked) button(row, '停止跟踪…', async () => this.plugin.ignoreDialog(entry.path));
+  private manualExclusions(body: HTMLElement) {
+    const settings = this.plugin.data.settings;
+    if (!settings.exclude) return;
+    // Only decode exact paths produced by the manual transfer action.
+    const paths = new Set<string>();
+    for (const line of settings.exclude.split(/\r?\n/)) {
+      if (!line.startsWith('/') || line.endsWith('/')) continue;
+      const path = line.slice(1).replace(/\\([!*?\[\]# ])/g, '$1');
+      try { if (exclusionRule(path) === line) paths.add(path); }
+      catch { /* Leave other user patterns untouched. */ }
+    }
+    if (!paths.size) return;
+    const group = body.createEl('details', { cls: 'eg-disclosure', attr: { 'data-eg-manual-exclusions': '' } });
+    const title = group.createEl('summary');
+    const list = group.createDiv();
+    let limit = 20;
+    const draw = () => {
+      title.setText(tr('手动忽略的文件') + ' · ' + paths.size);
+      list.empty();
+      if (!paths.size) { group.remove(); return; }
+      if (!group.open) return;
+      let count = 0;
+      for (const path of paths) {
+        if (++count > limit) break;
+        const row = new Setting(list).setName(path);
+        button(row.controlEl, '取消本机忽略', async () => {
+          const modal = new Modal(this.plugin.app);
+          modal.titleEl.setText(tr('取消本机忽略'));
+          modal.contentEl.createEl('p', { text: path });
+          modal.contentEl.createEl('p', { text: tr('移除本机忽略后，文件将重新按存储规则处理。') });
+          const actions = modal.contentEl.createDiv({ cls: 'eg-actions' });
+          button(actions, '取消', async () => modal.close());
+          button(actions, '确认移除', async () => {
+            if (settings !== this.plugin.data.settings || !settings.exclude.split(/\r?\n/).includes(exclusionRule(path)))
+              throw new Error(tr('规则已经变化，请重新打开设置'));
+            await this.plugin.setManualPathIgnored(path, false);
+            modal.close();
+            paths.delete(path);
+            draw();
+          }, true);
+          modal.open();
+        });
       }
+      if (paths.size > limit) button(list, '显示更多文件', async () => { limit += 20; draw(); });
     };
-    button(body, '添加排除规则', async () => {
-      const rule = exclusionRule(path, folder);
-      const settings = this.plugin.data.settings;
-      if (!settings.exclude.split(/\r?\n/).includes(rule)) settings.exclude = `${settings.exclude.trimEnd()}\n${rule}\n`;
-      await this.plugin.persist(); await this.render();
-    });
-    button(body, '预览实际匹配结果', showPreview);
-    body.createEl('h3', { text: tr('规则') });
-    const original = this.plugin.data.settings.exclude;
-    original.split(/\r?\n/).forEach((rule, index) => {
-      if (!rule || rule.startsWith('#')) return;
-      const row = body.createDiv({ cls: 'eg-row' }); row.createSpan({ text: rule });
-      button(row, '移除规则', async () => {
-        if (this.plugin.data.settings.exclude !== original) throw new Error('规则已经变化，请重新打开设置');
-        this.plugin.data.settings.exclude = original.split(/\r?\n/).filter((_, line) => line !== index).join('\n');
-        await this.plugin.persist(); await this.render();
-      });
-    });
-    const shared = body.createDiv();
-    body.createEl('h3', { text: tr('Git 忽略') });
-    const gitPreview = body.createDiv();
-    button(body, '预览 Git 忽略', async () => {
-      const entries = await this.plugin.engine.exclusionPreview(this.plugin.data.settings.exclude);
-      gitPreview.empty();
-      const matched = entries.filter(entry => entry.gitMatched);
-      gitPreview.createEl('p', { text: trf`匹配 ${matched.length} · 已跟踪 ${matched.filter(entry => entry.tracked).length}` });
-      for (const entry of matched) gitPreview.createEl('p', { text: `${entry.path} · ${tr(entry.tracked ? '已跟踪' : 'Git 忽略')}` });
-    });
-    button(body, '查看共享规则', async () => {
-      const sources = await this.plugin.engine.ignoreSources();
-      shared.empty();
-      for (const source of sources) button(shared, `编辑 ${source}`, async () => this.plugin.editIgnoreFile(source));
-      if (!sources.includes('.gitignore')) button(shared, '创建共享 .gitignore', async () => this.plugin.editIgnoreFile('.gitignore'));
-    });
+    group.addEventListener('toggle', draw);
+    draw();
   }
   async select(item: Repository, branch = item.default_branch || 'main', token = this.plugin.token) {
     await this.plugin.engine.exclusive(async () => {

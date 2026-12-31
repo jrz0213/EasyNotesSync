@@ -238,6 +238,8 @@ test('a Git removal announcement is visible to another device without changing c
   assert.deepEqual(await sender.ownedPaths(), []);
   r.fail();
   await assert.rejects(sender.publishGitRemoval(commit, async () => true), /network/);
+  await assert.rejects(sender.sync(), /尚未确认/);
+  assert.equal((await r.drive.list('changes')).length, 0);
   await sender.publishGitRemoval(commit, async record => record.gitBlob === gitBlob);
   await receiver.sync();
   assert.equal(await two.storage.text(path), 'original');
@@ -367,6 +369,8 @@ test('Git handoff publication waits for pushed proof and retries a failed upload
   r.fail();
   await assert.rejects(a.publishGitHandoff(['note.md'], commit, async () => true), /network/);
   assert.deepEqual(await a.ownedPaths(), ['note.md']);
+  await assert.rejects(a.sync(), /尚未确认/);
+  assert.equal((await r.drive.list('changes')).length, 1);
   await assert.rejects(a.publishGitHandoff(['note.md'], commit, async () => false), /尚未确认/);
   await a.publishGitHandoff(['note.md'], commit, async () => true);
   const published = r.files.size;
@@ -486,8 +490,9 @@ test('cloud conflict resolution detects a large attachment edit even when file t
   assert.equal((await sync.conflictReference('image.png')).local, await hash(after));
 });
 
-function simulatedOneDrive() {
+function simulatedOneDrive(interrupt?: { directory: '上传' | 'changes'; canResume: boolean }) {
   let serial = 0; let failPublication = false;
+  let placeholder: string | undefined;
   const objects = new Map<string, { id: string; parent: string; name: string; directory: boolean; bytes: Uint8Array; etag: string }>();
   const api = {
     listEntries: async (parent: string) => [...objects.values()].filter(item => item.parent === parent)
@@ -506,11 +511,21 @@ function simulatedOneDrive() {
   const uploader = {
     upload: async (target: { parent: string; name: string }, source: { size: number; read(a: number, b: number): Promise<Uint8Array> }) => {
       if (failPublication && objects.get(target.parent)?.name === 'changes') { failPublication = false; throw new Error('network interrupted'); }
+      if (interrupt && !placeholder && objects.get(target.parent)?.name === interrupt.directory) {
+        placeholder = (await api.createEmptyFile(target.parent, target.name)).id;
+        throw new Error('interrupted with a placeholder');
+      }
       if ([...objects.values()].some(item => item.parent === target.parent && item.name.toLowerCase() === target.name.toLowerCase())) throw new OneDriveUploadConflictError();
       const bytes = await source.read(0, source.size);
       if ([...objects.values()].some(item => item.parent === target.parent && item.name.toLowerCase() === target.name.toLowerCase())) throw new OneDriveUploadConflictError();
       const id = `item-${++serial}`;
       objects.set(id, { id, parent: target.parent, name: target.name, directory: false, bytes, etag: `v-${serial}` }); return { id };
+    },
+    resumePending: async (target: { parent: string; name: string }, source: { size: number; read(a: number, b: number): Promise<Uint8Array> }) => {
+      const item = placeholder && objects.get(placeholder);
+      if (!interrupt?.canResume || !item || item.parent !== target.parent || item.name !== target.name) return false;
+      item.bytes = await source.read(0, source.size);
+      return true;
     },
     clearAfterVerified: async () => {},
   };
@@ -577,6 +592,30 @@ test('OneDrive adapter resumes after a publication upload fails', async () => {
   await a.sync(); await b.sync();
   assert.equal(await second.storage.text('note.md'), 'after\n');
 });
+
+for (const [directory, kind] of [['上传', 'object'], ['changes', 'publication']] as const) {
+  test(`OneDrive cloud sync resumes the ${kind} upload before advertising it`, async () => {
+    const server = simulatedOneDrive({ directory, canResume: true }), first = fixture(), second = fixture();
+    const path = 'report.pdf', receiver = client(second, server.drive(second.storage));
+    await first.storage.write(path, 'report');
+    await assert.rejects(client(first, server.drive(first.storage)).sync(), /interrupted with a placeholder/);
+    await receiver.sync();
+    assert.equal(second.files.has(path), false);
+    await client(first, server.drive(first.storage)).sync();
+    await receiver.sync();
+    assert.equal(await second.storage.text(path), 'report');
+    assert.equal((await server.drive(first.storage).list('changes')).length, 1);
+  });
+
+  test(`OneDrive cloud sync rejects the ${kind} placeholder without a matching session`, async () => {
+    const server = simulatedOneDrive({ directory, canResume: false }), data = fixture();
+    await data.storage.write('report.pdf', 'report');
+    await assert.rejects(client(data, server.drive(data.storage)).sync(), /interrupted with a placeholder/);
+    await assert.rejects(client(data, server.drive(data.storage)).sync(), /同名文件/);
+    assert.equal((await server.drive(data.storage).list('changes')).length, 0);
+    assert.equal([...server.objects.values()].filter(item => !item.directory && !item.bytes.length).length, 1);
+  });
+}
 
 test('OneDrive adapter preserves a deleted note in Trash and propagates deletion', async () => {
   const server = simulatedOneDrive(); const first = fixture(); const second = fixture();
@@ -1285,6 +1324,99 @@ test('cloud deletion retries a failed publication after backup without losing th
   sender = client(first, server.drive); await sender.sync(); await receiver.sync();
   assert.equal(await second.storage.adapter.exists('note.md'), false);
   assert.equal((await server.drive.list('changes')).length, count + 1);
+});
+
+test('a pending cloud deletion respects temporary skips and new storage rules after restart', async () => {
+  for (const mode of ['temporary', 'ignore', 'manual'] as const) {
+    const server = remote(), first = fixture(), second = fixture(), path = 'report.pdf';
+    const sender = client(first, server.drive), receiver = client(second, server.drive);
+    await first.storage.write(path, 'original'); await sender.sync(); await receiver.sync();
+    await first.storage.remove(path); server.fail();
+    await assert.rejects(sender.sync(), /network/);
+    const retry = client(first, server.drive);
+    if (mode !== 'temporary') {
+      const rules = compileRules([{ id: 'changed', name: 'changed', pattern: path, channel: mode, enabled: true }]);
+      retry.skipLocalBySize = (name, size) => routeWithMargin(name, size, rules, 'cloud', 10)?.channel === mode;
+    }
+    await retry.sync(mode === 'temporary' ? { skipLocal: new Set([path]) } : {});
+    assert.equal((await server.drive.list('changes')).length, 1, mode);
+    await receiver.sync(); assert.equal(await second.storage.text(path), 'original');
+    assert.equal(await retry.needsSync(), mode === 'temporary');
+    retry.skipLocalBySize = undefined;
+    await retry.sync(); await receiver.sync();
+    assert.equal(second.files.has(path), false);
+  }
+});
+
+test('a filtered cloud publication retries with a fresh identity and retains skipped Git origins', async () => {
+  const server = remote(), first = fixture(), second = fixture(), path = 'held.pdf';
+  const sender = client(first, server.drive), receiver = client(second, server.drive);
+  const statePath = '.easy-github/cloud/test.json', origin = 'a'.repeat(40);
+  await first.storage.write(path, 'large'); await first.storage.write('ok.pdf', 'ok');
+  await sender.importGitOrigins({ [path]: origin });
+  server.fail(); await assert.rejects(sender.sync(), /network/);
+  type Pending = { pending: { id: string; clock: number; changes: { path: string }[] } };
+  const original = (await first.storage.json<Pending>(statePath))!.pending;
+  const retry = client(first, server.drive);
+  retry.skipLocalBySize = (_, size) => size > 3;
+  server.fail(); await assert.rejects(retry.sync(), /network/);
+  const filtered = (await first.storage.json<Pending>(statePath))!.pending;
+  assert.deepEqual(filtered.changes.map(change => change.path), ['ok.pdf']);
+  assert.notEqual(filtered.id, original.id); assert.ok(filtered.clock > original.clock);
+  await retry.sync(); await receiver.sync();
+  assert.equal(second.files.has(path), false);
+  assert.equal(await second.storage.text('ok.pdf'), 'ok');
+  assert.deepEqual(await server.drive.list('changes'), [`changes/${String(filtered.clock).padStart(12, '0')}-${filtered.id}`]);
+  retry.skipLocalBySize = undefined;
+  await retry.sync();
+  const keys = await server.drive.list('changes');
+  assert.equal(keys.length, 2);
+  assert.equal(JSON.parse(new TextDecoder().decode(server.files.get(keys[1]))).changes[0].gitBase, origin);
+});
+
+test('an acknowledged cloud deletion is reconciled without re-upload after a lost response and a new skip', async () => {
+  const server = remote(), first = fixture(), second = fixture(), path = 'report.pdf';
+  const sender = client(first, server.drive), receiver = client(second, server.drive);
+  await first.storage.write(path, 'original'); await sender.sync(); await receiver.sync();
+  const upload = server.drive.upload;
+  let attempts = 0;
+  server.drive.upload = async (key, bytes, progress) => {
+    await upload(key, bytes, progress);
+    if (key.startsWith('changes/')) { attempts++; throw new Error('response lost'); }
+  };
+  await first.storage.remove(path); await assert.rejects(sender.sync(), /response lost/);
+  const retry = client(first, server.drive);
+  retry.skipLocalBySize = () => true;
+  await retry.sync(); await receiver.sync();
+  assert.equal(attempts, 1);
+  assert.equal((await server.drive.list('changes')).length, 2);
+  assert.equal(second.files.has(path), false);
+  assert.deepEqual(await retry.ownedPaths(), []);
+  assert.equal(await retry.needsSync(), false);
+});
+
+test('a cloud retry preserves a mismatching remote manifest and the local pending record', async () => {
+  const server = remote(), data = fixture(), sender = client(data, server.drive);
+  await data.storage.write('report.pdf', 'data'); server.fail(); await assert.rejects(sender.sync(), /network/);
+  const statePath = '.easy-github/cloud/test.json';
+  const state = (await data.storage.json<{ pending: { clock: number; id: string } }>(statePath))!;
+  const key = `changes/${String(state.pending.clock).padStart(12, '0')}-${state.pending.id}`;
+  const different = new TextEncoder().encode(JSON.stringify({ ...state.pending, changes: [] }));
+  server.files.set(key, different);
+  await assert.rejects(client(data, server.drive).sync(), /同名文件/);
+  assert.deepEqual(server.files.get(key), different);
+  assert.deepEqual(await data.storage.json(statePath), state);
+});
+
+test('a pending cloud update cannot publish after another channel takes ownership', async () => {
+  const server = remote(), first = fixture(), sender = client(first, server.drive), path = 'report.pdf';
+  await first.storage.write(path, 'original'); await sender.sync();
+  await first.storage.write(path, 'update'); server.fail(); await assert.rejects(sender.sync(), /network/);
+  const retry = client(first, server.drive); retry.blockedPaths.add(path);
+  await assert.rejects(retry.sync(), /已由 Git/);
+  assert.equal((await server.drive.list('changes')).length, 1);
+  retry.blockedPaths.clear(); await retry.sync();
+  assert.equal((await server.drive.list('changes')).length, 2);
 });
 
 test('a file recreated during cloud deletion is eventually published again', async () => {

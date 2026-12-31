@@ -23,6 +23,8 @@ export interface CloudDrive {
 }
 interface Change { path: string; before: string | null; after: string | null; gitBase?: string; gitHandoff?: { commit: string }; size?: number; createdAt?: number; modifiedAt?: number }
 interface Publication { id: string; clock: number; library: string; changes: Change[] }
+interface CloudSyncOptions { skipLocal?: ReadonlySet<string> }
+const publicationKey = (record: Publication) => `changes/${String(record.clock).padStart(12, '0')}-${record.id}`;
 export interface GitCloudRemoval { path: string; head: string; commit: string; gitBlob: string; oid: string; size: number }
 export interface CloudConflict { path: string; local: string | null; remote: string | null; reason: string; remoteSize?: number; remoteCreatedAt?: number; remoteModifiedAt?: number }
 export class CloudObjectMissingError extends Error {
@@ -276,7 +278,50 @@ export class CloudSync {
   }
   private async publish(state: CloudState) {
     const pending = state.pending!;
-    await this.drive.upload(`changes/${String(pending.clock).padStart(12, '0')}-${pending.id}`, encode(pending));
+    await this.drive.upload(publicationKey(pending), encode(pending));
+    await this.confirmPublication(state);
+  }
+  private async retryPublication(state: CloudState, options: CloudSyncOptions | 'verified-migration') {
+    const pending = state.pending!;
+    // A lost upload response may leave an immutable, already visible publication.
+    // Reconcile it before consulting today's rules or changing the pending batch.
+    const matches = (await this.drive.list('changes')).filter(name => name.endsWith(`-${pending.id}`));
+    if (matches.length) {
+      if (matches.length !== 1 || matches[0] !== publicationKey(pending)) throw new Error('云端修改清单编号不一致');
+      const actual = await this.drive.download(matches[0]), expected = encode(pending);
+      if (actual.length !== expected.length || !actual.every((byte, index) => byte === expected[index]))
+        throw new Error('云端存在不同的同名文件，请处理冲突');
+      return this.confirmPublication(state);
+    }
+    if (options !== 'verified-migration') {
+      const changes: Change[] = [];
+      for (const change of pending.changes) {
+        const { path } = change;
+        this.validatePath(path, false);
+        // Explicit migrations require a fresh Git proof. Ordinary Git imports
+        // retain their origin in gitOrigins until their publication succeeds.
+        if (change.gitHandoff || change.gitBase && state.gitOrigins?.[path] !== change.gitBase)
+          throw new Error('Git 交接内容尚未确认');
+        if (options.skipLocal?.has(path) || state.gitBases?.[path] || state.gitHandoffs?.[path]) continue;
+        let size = change.size;
+        if (size === undefined && change.after && this.skipLocalBySize) size = await this.remoteObjectSize(change.after);
+        if (await this.skipLocalScan(path, state, size)) continue;
+        this.validatePath(path);
+        changes.push(change);
+      }
+      if (changes.length !== pending.changes.length) {
+        // Skipped paths keep their old baselines and can be rediscovered on a
+        // later scan. Never reuse the old ID for different publication bytes.
+        if (changes.length) state.pending = { ...pending, id: crypto.randomUUID(), clock: ++state.clock, changes };
+        else delete state.pending;
+        await this.save(state);
+        if (!state.pending) return;
+      }
+    }
+    await this.publish(state);
+  }
+  private async confirmPublication(state: CloudState) {
+    const pending = state.pending!;
     for (const change of pending.changes) {
       this.rememberBase(state, change.path, change.after, change.size);
       if (state.gitOrigins) delete state.gitOrigins[change.path];
@@ -416,7 +461,7 @@ export class CloudSync {
         if (state.pending.changes.length !== 1 || change.path !== path || change.after !== oid
             || change.gitBase !== record.gitBlob || change.size !== size)
           throw new Error('请先完成网盘同步并处理冲突');
-        await this.publish(state);
+        await this.retryPublication(state, 'verified-migration');
         return;
       }
       if (state.base[path] === oid) return;
@@ -512,7 +557,7 @@ export class CloudSync {
           if (!before || !await verifyPushed(path, before, commit)) throw new Error('Git 交接内容尚未确认');
         }
         this.drive.reset?.();
-        await this.publish(state);
+        await this.retryPublication(state, 'verified-migration');
         return;
       }
     } finally { this.busy = false; }
@@ -571,7 +616,7 @@ export class CloudSync {
       return result;
     } finally { this.busy = false; }
   }
-  async sync(options: { skipLocal?: ReadonlySet<string> } = {}) {
+  async sync(options: CloudSyncOptions = {}) {
     if (this.busy) throw new Error('网盘任务正在进行');
     this.busy = true;
     try {
@@ -594,7 +639,7 @@ export class CloudSync {
       this.validatePaths([...selected, ...Object.keys(state.gitBases ?? {})], false);
       for (const path of [...selected, ...Object.keys(state.gitBases ?? {})])
         if (!Object.hasOwn(state.base, path) && !state.gitHandoffs?.[path] && !await this.skipLocalScan(path, state)) this.validatePath(path);
-      if (state.pending) await this.publish(state);
+      if (state.pending) await this.retryPublication(state, options);
       if (state.conflicts.length) throw new Error('有网盘冲突，请选择并保存处理结果');
       const seen = new Set(state.seen);
       const waiting = new Set<string>();

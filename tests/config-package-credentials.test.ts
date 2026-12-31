@@ -16,6 +16,13 @@ test('portable JSON moves preferences between devices without transferring repos
   assert.deepEqual(restored, { ...destination, transferConcurrency: 2, syncReadMiBPerSecond: 12 });
 });
 
+test('settings import rejects array-valued storage channels instead of treating them as Git', () => {
+  const rule = { id: 'doc', name: 'Docs', pattern: '**/*.md', channel: ['git'], enabled: true };
+  const data = { plugin: 'easynotessync', version: 1, language: 'zh',
+    settings: { autoSync: false, intervalMinutes: 30, storageRules: [rule] } };
+  assert.throws(() => parsePortable(JSON.stringify(data)), /上传渠道/);
+});
+
 test('partial settings imports preserve omitted choices and full exports restore explicit defaults', () => {
   const current = { repository: 'writer/notes', autoSync: true, intervalMinutes: 60, routingMarginMB: 17, commitTemplate: 'custom' } as Settings;
   const partial = { plugin: 'easynotessync', version: 1, language: 'zh', settings: { autoSync: false, intervalMinutes: 30 } };

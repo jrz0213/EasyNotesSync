@@ -1619,6 +1619,94 @@ test('history pagination, parent comparison and deleted file recovery preserve v
   } finally { await cleanup(); }
 });
 
+test('exact Git exclusions distinguish leading spaces and preserve escaped trailing spaces on append', async () => {
+  const { engine, storage, root, cleanup } = await fixture();
+  try {
+    execFileSync('git', ['init', '-q', root]);
+    const check = (file: string) => spawnSync('git', ['-C', root, 'check-ignore', '--no-index', '-q', '--', file]).status;
+    await storage.write('.gitignore', exclusionRule(' note.md') + '\r\n/archived\\ \r\n');
+    assert.equal(check(' note.md'), 0);
+    assert.equal(check('note.md'), 1);
+    assert.throws(() => exclusionRule('   '));
+    assert.throws(() => exclusionRule('note.md\n'));
+    await engine.includePath('other.md', false, 'git');
+    assert.ok((await storage.text('.gitignore')).startsWith('/\\ note.md\r\n/archived\\ \r\n'));
+  } finally { await cleanup(); }
+});
+
+test('unreadable recovery journals never silently roll back to an older transaction', async () => {
+  const { storage, cleanup } = await fixture();
+  try {
+    const journal = '.easy-github/transaction.json';
+    await storage.write(journal, '{"step":1}');
+    await storage.write(journal + '.tmp', '{"step":2}');
+    const read = storage.adapter.readBinary;
+    storage.adapter.readBinary = async file => {
+      if (file === journal + '.tmp') throw Object.assign(new Error('read failed'), { code: 'EIO' });
+      return read(file);
+    };
+    await assert.rejects(storage.json(journal), { code: 'EIO' });
+    storage.adapter.readBinary = read;
+    assert.deepEqual(await storage.json(journal), { step: 2 });
+    await storage.write(journal + '.tmp', '{"step":');
+    assert.deepEqual(await storage.json(journal), { step: 1 });
+  } finally { await cleanup(); }
+});
+
+test('sync logs recover healthy entries alongside malformed records and accept new saves', async () => {
+  const { storage, cleanup } = await fixture();
+  try {
+    const file = '.easy-github/sync-records.json';
+    const records = new SyncRecords(storage);
+    const row = { id: 'keep', startedAt: 5, finishedAt: 6, result: 'success', phase: 'idle', message: 'done' } as const;
+    await storage.atomicJson(file, [null, row, { ...row, message: {} }, { ...row, path: 7 }]);
+    assert.deepEqual(await records.read(), [row]);
+    await records.save({ ...row, id: 'new' });
+    assert.deepEqual((await records.read()).map(item => item.id), ['new', 'keep']);
+  } finally { await cleanup(); }
+});
+
+test('broken sync log JSON is kept separately and no longer prevents writing the next record', async () => {
+  const { storage, cleanup } = await fixture();
+  try {
+    const file = '.easy-github/sync-records.json';
+    const records = new SyncRecords(storage);
+    await storage.write(file, '[{"unfinished":');
+    await records.recover();
+    await records.save({ id: 'new', startedAt: 1, finishedAt: 2, result: 'success', phase: 'idle', message: 'done' });
+    const backup = (await storage.adapter.list('.easy-github')).files.find(path => path.startsWith(file + '.damaged-'));
+    assert.ok(backup);
+    assert.equal(await storage.text(backup), '[{"unfinished":');
+    assert.equal((await new SyncRecords(storage).read())[0].id, 'new');
+  } finally { await cleanup(); }
+});
+
+test('malformed transfer rows do not hide completed files or block the next upload', async () => {
+  const { storage, cleanup } = await fixture();
+  try {
+    const row = { id: 'ok', connection: 'cloud', path: 'old.md', size: 2, status: '完成', startedAt: 1 };
+    await storage.atomicJson('.easy-github/transfers.json', [null, row, { ...row, path: 42 }, { ...row, error: true }]);
+    const transfers = new Transfers(storage, () => {});
+    assert.deepEqual(await transfers.list(), [row]);
+    await transfers.run('cloud', 'new.md', 1, async () => {});
+    assert.deepEqual((await transfers.list()).map(item => item.path), ['new.md', 'old.md']);
+  } finally { await cleanup(); }
+});
+
+test('diagnostics hide quoted provider fields and refresh tokens before saving', async () => {
+  const { storage, cleanup } = await fixture();
+  try {
+    const records = new SyncRecords(storage);
+    const message = JSON.stringify({ access_token: 'sample "escaped" credential', refreshToken: 'sample2', message: 'retry later' });
+    await records.save({ id: 'error', startedAt: 1, finishedAt: 2, phase: 'push', result: 'failure',
+      operation: 'refresh_token=temporary-value', message });
+    const text = await storage.text('.easy-github/sync-records.json');
+    assert.doesNotMatch(text, /sample|escaped|credential|temporary-value/);
+    assert.match(text, /retry later/);
+    assert.equal(redact('tokenizer.md'), 'tokenizer.md');
+  } finally { await cleanup(); }
+});
+
 test('sync diagnostics retain twenty entries, redact secrets and recover interrupted runs', async () => {
   const { storage, cleanup } = await fixture();
   try {
@@ -3680,6 +3768,55 @@ test('existing clone rejects an unmerged index before committing local changes',
   } finally { await clone?.cleanup(); await seed.cleanup(); await remote.cleanup(); }
 });
 
+test('a Desktop clone rejects incomplete worktrees before saving or syncing and accepts intent-to-add', async t => {
+  const remote = await remoteFixture(); const seed = await fixture();
+  const source = new Engine(seed.storage, remote.send, { ...defaults, repository: 'example/notes', lfs: false }, () => 'test');
+  try {
+    await seed.storage.write('note.md', 'original');
+    await seed.storage.write('other/private.md', 'tracked outside the selection');
+    await source.sync();
+    for (const mode of ['--skip-worktree', '--assume-unchanged', '--no-sparse-index', '--sparse-index', '--intent-to-add']) {
+      await t.test(mode, async () => {
+        const { engine, native, storage, cleanup } = await existingFixture(remote);
+        try {
+          const file = 'other/private.md';
+          if (mode === '--intent-to-add') {
+            await storage.write('later.md', 'pending');
+            native('add', '-N', 'later.md');
+          } else if (mode === '--skip-worktree' || mode === '--assume-unchanged') {
+            native('update-index', mode, file);
+            await storage.remove(file);
+          } else {
+            native('sparse-checkout', 'set', '--cone', mode, 'visible');
+            assert.equal(await storage.adapter.exists(file), false);
+            if (mode === '--sparse-index') assert.match(native('ls-files', '--sparse'), /other\//);
+          }
+          const head = native('rev-parse', 'HEAD');
+          const index = await storage.read('.git/index');
+          await storage.write('note.md', 'unsaved edit');
+          if (mode === '--intent-to-add') {
+            const intent = native('ls-files', '--debug', 'later.md');
+            assert.equal(await engine.commitLocal('local edit'), true);
+            assert.equal(native('show', 'HEAD:note.md'), 'unsaved edit');
+            assert.equal(native('ls-files', '--debug', 'later.md'), intent);
+            return;
+          }
+          const reason = mode === '--assume-unchanged' ? /assume-unchanged/ : /稀疏检出|skip-worktree/;
+          await assert.rejects(engine.commitLocal('local edit'), reason);
+          await assert.rejects(engine.sync(), reason);
+          assert.equal(native('rev-parse', 'HEAD'), head);
+          assert.equal(native('show', 'HEAD:' + file), 'tracked outside the selection');
+          assert.deepEqual(await storage.read('.git/index'), index);
+          assert.equal(await storage.adapter.exists('.git/index.lock'), false);
+          assert.equal(await storage.adapter.exists(file), false);
+          assert.equal(await storage.text('note.md'), 'unsaved edit');
+          assert.equal(await engine.transaction(), null);
+        } finally { await cleanup(); }
+      });
+    }
+  } finally { await seed.cleanup(); await remote.cleanup(); }
+});
+
 test('an explicitly staged ignored file remains staged and stays out of plugin commits', async () => {
   const remote = await remoteFixture(); const seed = await fixture();
   const first = new Engine(seed.storage, remote.send, { ...defaults, repository: 'example/notes', lfs: false }, () => 'test');
@@ -5020,7 +5157,7 @@ test('parent local ignore refresh observes changed ancestor ignore rules', async
 
 test('parent local ignore refresh handles a large hidden directory', async t => {
   const data = await fixture('vault');
-  const { engine, storage, directory, cleanup } = data;
+  const { engine, directory, cleanup } = data;
   try {
     await fs.mkdir(data.root, { recursive: true });
     execFileSync('git', ['init', '-q', directory]);

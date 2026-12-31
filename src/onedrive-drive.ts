@@ -97,7 +97,15 @@ export class OneDriveDrive implements CloudDrive {
     const files = (await this.directory(parent)).entries.filter(entry => !entry.directory);
     const keys = files.map(entry => entry.name.toLowerCase());
     if (new Set(keys).size !== keys.length) throw new Error('云端存在同名文件，请先整理');
-    return files.map(entry => `${prefix}/${entry.name}`);
+    // OneDrive can expose an upload session as a zero-byte item. Keep it
+    // visible to find() for session verification, but out of completed lists.
+    const emptyOid = prefix === 'objects' && files.some(entry => entry.size === 0) ? await hash(new Uint8Array()) : undefined;
+    const complete = files.filter(entry => {
+      if (entry.size !== 0) return true;
+      if (prefix === 'changes') return false;
+      return prefix !== 'objects' || !/^[a-f0-9]{64}$/.test(entry.name) || entry.name === emptyOid;
+    });
+    return complete.map(entry => `${prefix}/${entry.name}`);
   }
   async stat(key: string) { const entry = await this.find(key); return entry ? { size: entry.size } : null; }
   async downloadFile(key: string, path: string, progress: (completed: number) => Promise<void>, oid = key.split('/').at(-1)!) {

@@ -1,4 +1,4 @@
-import { Storage } from './storage';
+import { readHistoryRows, type Storage } from './storage';
 import type { SyncPhase } from './engine';
 
 export interface SyncRecord {
@@ -25,7 +25,7 @@ export function redact(value: string, credentials: Iterable<string> = []): strin
   return value.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, '[已隐藏私钥]')
     .replace(/(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+)/g, '[已隐藏令牌]')
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[已隐藏授权]')
-    .replace(/\b(?:token|password|authorization|access_token|client_secret)\s*[=:]\s*[^\s,;]+/gi, '[已隐藏凭据]')
+    .replace(/\b(?:(?:access[_-]?|refresh[_-]?|id[_-]?)?token|password|authorization|client[_-]?secret)["']?\s*[=:]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi, '[已隐藏凭据]')
     .replace(/https?:\/\/[^\s<>"']+/gi, '[连接地址]');
 }
 
@@ -37,6 +37,7 @@ export class SyncRecords {
   get hasPendingRecords() { return this.unsaved.length > 0; }
   private sanitized(record: SyncRecord, credentials: readonly string[]): SyncRecord {
     return { ...record, message: redact(record.message, credentials).slice(0, 500),
+      ...(record.operation ? { operation: redact(record.operation, credentials).slice(0, 500) } : {}),
       ...(record.path ? { path: redact(record.path, credentials).slice(0, 500) } : {}) };
   }
   async previewRecords(refresh = false): Promise<SyncRecord[]> {
@@ -52,7 +53,11 @@ export class SyncRecords {
     }
   }
   async read(): Promise<SyncRecord[]> {
-    const saved = await this.storage.json<SyncRecord[]>(PATH) ?? [];
+    const saved = await readHistoryRows<SyncRecord>(this.storage, PATH, row =>
+      typeof row.id === 'string' && Number.isFinite(row.startedAt) && typeof row.message === 'string' &&
+      ['running', 'success', 'failure', 'interrupted'].includes(row.result) &&
+      ['idle', 'prepare', 'fetch', 'merge', 'apply', 'attachments', 'push'].includes(row.phase) &&
+      [row.operation, row.path, row.destinationId].every(value => value === undefined || typeof value === 'string'));
     const unsavedIds = new Set(this.unsaved.map(record => record.id));
     const records = [...this.unsaved, ...saved.filter(record => !unsavedIds.has(record.id))];
     if (records.length === 0) return [];

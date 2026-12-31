@@ -143,6 +143,89 @@ export async function pushParentHandoff(git: ParentGit, binding: ParentBinding,
   }
 }
 
+// Native Git's --no-overwrite-ignore protects fast-forwards, but a three-way
+// merge can still overwrite ignored files. Include ignored paths and collapse
+// untracked directories so unrelated caches never need to be enumerated.
+async function protectUntrackedPaths(git: ParentGit, fs: typeof Fs, path: typeof Path, root: string, writes: string[]) {
+  if (!writes.length) return;
+  const key = (file: string) => path.sep === '\\' ? file.toLowerCase() : file;
+  const listing = await git(['ls-files', '--others', '--directory', '--no-empty-directory', '-z']);
+  if (!listing) return;
+  const blocked = (file: string) => new Error('合并可能覆盖本机未跟踪的文件或目录，请先移到仓库外再同步：' + file);
+  const targets = new Set(writes.map(key));
+  const untracked = new Set<string>();
+  for (const file of listing.split('\0')) {
+    if (!file) continue;
+    const name = key(file.replace(/\/$/, ''));
+    // Git lists individual children of directories that also contain tracked files.
+    for (let slash = name.indexOf('/'); slash !== -1; slash = name.indexOf('/', slash + 1)) {
+      if (targets.has(name.slice(0, slash))) throw blocked(file);
+    }
+    untracked.add(name);
+  }
+  for (const file of writes) {
+    let current = '', insideUntracked = false;
+    for (const part of file.split('/')) {
+      current = current ? current + '/' + part : part;
+      if (!insideUntracked && !untracked.has(key(current))) continue;
+      const entry = await fs.promises.lstat(path.join(root, current)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!entry) break;
+      if (current === file || !entry.isDirectory()) throw blocked(current);
+      insideUntracked = true;
+    }
+  }
+}
+
+export async function verifyParentMerge(
+  git: ParentGit, fs: typeof Fs, path: typeof Path, root: string, prefix: string,
+  head: string, fetched: string, eligible: EligibleParentFile,
+) {
+  if (!commitOid.test(head) || !commitOid.test(fetched)) throw new Error('无法确定待合并的提交');
+  if (head === fetched) return;
+  const base = (await git(['merge-base', head, fetched])).trimEnd();
+  if (base === fetched) return;
+  // A checkout writes across the repository even for vault-only commits.
+  // Apply routing rules to vault paths and protect untracked files everywhere.
+  const incoming = (await git(['diff', '--name-status', '--no-renames', '-z', base, fetched, '--'])).split('\0');
+  const paths: string[] = [], writes: string[] = [];
+  for (let i = 0; i < incoming.length - 1; i += 2) {
+    const file = incoming[i + 1];
+    if (file.startsWith(prefix + '/')) paths.push(file);
+    if (incoming[i] !== 'D') writes.push(file);
+  }
+  for (let index = 0; index < paths.length;) {
+    // Keep native command lines below the Windows limit, even with quoted paths.
+    const batch: string[] = [];
+    let length = 0;
+    while (index < paths.length && length < 8000 && batch.length < 128) {
+      const file = paths[index++];
+      batch.push(file); length += file.length + 4;
+    }
+    const entries = new Map<string, number>();
+    const listing = await git(['--literal-pathspecs', 'ls-tree', '-l', '-z', fetched, '--', ...batch]);
+    for (const entry of listing.split('\0').filter(Boolean)) {
+      const separator = entry.indexOf('\t');
+      const file = entry.slice(separator + 1);
+      const metadata = /^(100644|100755) blob [a-f0-9]+ +([0-9]+)$/.exec(entry.slice(0, separator));
+      if (!metadata || separator < 0 || !Number.isSafeInteger(Number(metadata[2])))
+        throw new Error('请在 GitHub Desktop 检查特殊文件：' + file);
+      entries.set(file, Number(metadata[2]));
+    }
+    for (const file of batch) {
+      let size = entries.get(file);
+      if (size === undefined) {
+        try { size = (await fs.promises.lstat(path.join(root, file))).size; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; size = 0; }
+      }
+      if (!eligible(file.slice(prefix.length + 1), size, true)) throw new Error('远端包含当前规则排除的文件，请检查后继续：' + file);
+    }
+  }
+  await protectUntrackedPaths(git, fs, path, root, writes);
+}
+
 /** The running Git process owns ref updates and index locks, including partial commits. */
 export async function synchronizeParent(
   git: ParentGit, fs: typeof Fs, path: typeof Path, root: string, binding: ParentBinding,
@@ -190,45 +273,14 @@ export async function synchronizeParent(
       await verify();
       await saveLocal();
     }
-    // A native checkout writes every incoming path; stop before applying a vault path
-    // whose content belongs to a different transfer channel.
     const checkedHead = (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
-    if (!commitOid.test(checkedHead)) throw new Error('无法确定本机提交');
-    const base = (await git(['merge-base', checkedHead, fetched])).trimEnd();
-    const incoming = await git(['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', base, fetched, '--', prefix]);
-    const paths = incoming.split('\0').filter(file => file.startsWith(prefix + '/'));
-    for (let index = 0; index < paths.length;) {
-      // Keep native command lines below the Windows limit, even with quoted paths.
-      const batch: string[] = [];
-      let length = 0;
-      while (index < paths.length && length < 8000 && batch.length < 128) {
-        const file = paths[index++];
-        batch.push(file); length += file.length + 4;
-      }
-      const entries = new Map<string, number>();
-      const listing = await git(['--literal-pathspecs', 'ls-tree', '-l', '-z', fetched, '--', ...batch]);
-      for (const entry of listing.split('\0').filter(Boolean)) {
-        const separator = entry.indexOf('\t');
-        const file = entry.slice(separator + 1);
-        const metadata = /^(100644|100755) blob [a-f0-9]+ +([0-9]+)$/.exec(entry.slice(0, separator));
-        if (!metadata || separator < 0 || !Number.isSafeInteger(Number(metadata[2])))
-          throw new Error('请在 GitHub Desktop 检查特殊文件：' + file);
-        entries.set(file, Number(metadata[2]));
-      }
-      for (const file of batch) {
-        let size = entries.get(file);
-        if (size === undefined) {
-          try { size = (await fs.promises.lstat(path.join(root, file))).size; }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; size = 0; }
-        }
-        if (!eligible(file.slice(prefix.length + 1), size, true)) throw new Error('远端包含当前规则排除的文件，请检查后继续：' + file);
-      }
-    }
+    await verifyParentMerge(git, fs, path, root, prefix, checkedHead, fetched, eligible);
     const staged = await git(['diff', '--cached', '--name-only', '-z']);
     await verify();
     if ((await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim() !== checkedHead)
       throw new Error('本机 Git 分支已变化，请重新同步');
-    await git(['-c','user.name=' + author.name,'-c','user.email=' + author.email,'-c','submodule.recurse=false','merge', ...(staged ? ['--ff-only'] : []), '--no-edit', fetched]);
+    await git(['-c','user.name=' + author.name,'-c','user.email=' + author.email,'-c','submodule.recurse=false','merge',
+      ...(staged ? ['--ff-only'] : []), '--no-overwrite-ignore', '--no-edit', fetched]);
     await verify();
     const tip = (await git(['rev-parse', '--verify', 'refs/heads/' + branch + '^{commit}'])).trim();
     if (!commitOid.test(tip)) throw new Error('无法确定待推送的提交');

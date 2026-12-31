@@ -29,8 +29,14 @@ Under **Sync settings → Storage rules**, rules apply in order. Each file uses 
 | --- | --- |
 | Git | Notes, common source files, and images up to 50 MiB |
 | Cloud drive | Those file types over 50 MiB and up to 200 MiB, plus PDFs, office documents, ebooks, media, and data files up to 200 MiB |
-| Manual transfer | Remaining files up to 1 GiB, including unlisted extensions. Choose the destination under **Transfers** |
-| Ignore | Files in hidden folders and files over 1 GiB |
+| Manual transfer | Remaining files up to 200 MiB, including unlisted extensions. Choose the destination under **Transfers** |
+| Ignore | Files in hidden folders and files over 200 MiB |
+
+The table applies to new files. Files already stored in Git or a cloud drive have a 10 MiB switching buffer by default. At the 50 MiB boundary, a Git file stays in Git through 60 MiB and a cloud file stays in the cloud down to 40 MiB. This buffer only applies to switches between Git and the cloud.
+
+To review files you ignored under **Manual transfer**, open **Sync settings → Manually ignored files**. Choose **Remove local exclusion** and confirm to apply your storage rules again. The local file and Git ignore rules stay intact.
+
+History supports line and side-by-side comparisons for eligible text files. Files outside the comparison list or above the preview limit show sizes only. The default preview limit is 100 MiB and can be adjusted in settings.
 
 ## Transfer settings to another device
 
